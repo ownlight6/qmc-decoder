@@ -211,6 +211,20 @@ fn parse_nskeyed_archiver_credentials(data: &[u8]) -> Result<QQMusicCredentials,
             .map(|s| s.to_string())
     }
 
+    // Helper to extract a non-zero integer ID from a plist value
+    fn resolve_int_id(val: &Value) -> Option<String> {
+        if let Some(int_val) = val.as_unsigned_integer() {
+            if int_val != 0 {
+                return Some(int_val.to_string());
+            }
+        } else if let Some(int_val) = val.as_signed_integer() {
+            if int_val > 0 {
+                return Some(int_val.to_string());
+            }
+        }
+        None
+    }
+
     // Find the user info dictionary (the object with strAuthst key)
     let mut uin = None;
     let mut authst = None;
@@ -220,19 +234,19 @@ fn parse_nskeyed_archiver_credentials(data: &[u8]) -> Result<QQMusicCredentials,
             if d.contains_key("strAuthst") {
                 // Found the user info dict
                 if let Some(v) = d.get("strAuthst") {
-                    authst = resolve_uid_string(objects, v);
+                    authst = resolve_uid_string(objects, v).filter(|s| !s.is_empty());
                 }
                 if let Some(v) = d.get("strUserAccount") {
-                    uin = resolve_uid_string(objects, v);
+                    uin = resolve_uid_string(objects, v).filter(|s| !s.is_empty());
                 }
-                // Also check for nCurrUseId as fallback (it's a direct integer, not UID)
+                // Fall back to direct integer IDs (nUserId first, then nCurrUseId)
                 if uin.is_none() {
-                    if let Some(v) = d.get("nCurrUseId") {
-                        // nCurrUseId is typically a direct unsigned integer value
-                        if let Some(int_val) = v.as_unsigned_integer() {
-                            uin = Some(int_val.to_string());
-                        } else if let Some(int_val) = v.as_signed_integer() {
-                            uin = Some(int_val.to_string());
+                    for key in &["nUserId", "nCurrUseId"] {
+                        if let Some(v) = d.get(key) {
+                            if let Some(id) = resolve_int_id(v) {
+                                uin = Some(id);
+                                break;
+                            }
                         }
                     }
                 }
@@ -337,26 +351,23 @@ fn read_utf16_le_string(data: &[u8], offset: usize, max_len: usize) -> String {
     String::from_utf16_lossy(&chars)
 }
 
-/// Get QQ Music credentials from the macOS plist file.
-///
-/// Reads the `AutoLoginUserInfo` from the QQ Music preferences plist,
-/// parses the NSKeyedArchiver format, and extracts the UIN and auth key.
+/// Return candidate macOS QQ Music preferences plist paths in priority order:
+/// 1. Non-sandboxed official/Homebrew build
+/// 2. Mac App Store sandboxed build
 #[cfg(target_os = "macos")]
-pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
-    let plist_path = dirs::home_dir()
-        .ok_or_else(|| {
-            EkeyFetchError::NoCredentials("Cannot determine home directory".to_string())
-        })?
-        .join("Library/Containers/com.tencent.QQMusicMac/Data/Library/Preferences/com.tencent.QQMusicMac.plist");
+fn macos_plist_candidates(home: &Path) -> Vec<std::path::PathBuf> {
+    vec![
+        home.join("Library/Preferences/com.tencent.QQMusicMac.plist"),
+        home.join(
+            "Library/Containers/com.tencent.QQMusicMac/Data/Library/Preferences/com.tencent.QQMusicMac.plist",
+        ),
+    ]
+}
 
-    if !plist_path.exists() {
-        return Err(EkeyFetchError::NoCredentials(format!(
-            "QQ Music preferences not found at {}",
-            plist_path.display()
-        )));
-    }
-
-    let plist_value = Value::from_file(&plist_path).map_err(|e| {
+/// Read QQ Music credentials from a specific macOS preferences plist file.
+#[cfg(target_os = "macos")]
+fn read_credentials_from_plist(plist_path: &Path) -> Result<QQMusicCredentials, EkeyFetchError> {
+    let plist_value = Value::from_file(plist_path).map_err(|e| {
         EkeyFetchError::ParseError(format!("Failed to read QQ Music plist: {}", e))
     })?;
 
@@ -376,6 +387,76 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
     })?;
 
     parse_nskeyed_archiver_credentials(data)
+}
+
+/// Resolve QQ Music credentials from an ordered list of candidate plist paths.
+///
+/// Checks existing files in descending modification-time order (most recently
+/// updated first, preserving candidate order on ties), falling back if an
+/// earlier file lacks valid credentials.
+#[cfg(target_os = "macos")]
+fn get_qqmusic_credentials_from_paths(
+    candidates: &[std::path::PathBuf],
+) -> Result<QQMusicCredentials, EkeyFetchError> {
+    let mut existing: Vec<(usize, &std::path::PathBuf, Option<std::time::SystemTime>)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.exists())
+        .map(|(idx, p)| {
+            let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            (idx, p, mtime)
+        })
+        .collect();
+
+    if existing.is_empty() {
+        let checked = candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(EkeyFetchError::NoCredentials(format!(
+            "QQ Music preferences not found at: {}",
+            checked
+        )));
+    }
+
+    // Sort newest first; preserve candidate order when modification times tie or are unavailable.
+    existing.sort_by(|a, b| match (b.2, a.2) {
+        (Some(tb), Some(ta)) => tb.cmp(&ta).then_with(|| a.0.cmp(&b.0)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.0.cmp(&b.0),
+    });
+
+    let mut first_err: Option<EkeyFetchError> = None;
+    for (_, path, _) in existing {
+        match read_credentials_from_plist(path) {
+            Ok(creds) => return Ok(creds),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    Err(first_err.unwrap_or_else(|| {
+        EkeyFetchError::NoCredentials("Could not read QQ Music credentials".to_string())
+    }))
+}
+
+/// Get QQ Music credentials from the macOS plist file.
+///
+/// Reads the `AutoLoginUserInfo` from the QQ Music preferences plist
+/// (checking both non-sandboxed and sandboxed paths), parses the
+/// NSKeyedArchiver format, and extracts the UIN and auth key.
+#[cfg(target_os = "macos")]
+pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
+    let home = dirs::home_dir().ok_or_else(|| {
+        EkeyFetchError::NoCredentials("Cannot determine home directory".to_string())
+    })?;
+    let candidates = macos_plist_candidates(&home);
+    get_qqmusic_credentials_from_paths(&candidates)
 }
 
 // ============================================================
@@ -1175,5 +1256,133 @@ mod tests {
         assert_eq!(info.song_id, 123456789);
         assert_eq!(info.media_mid, "003aBcDeFgHiJk");
         assert_eq!(info.filename, "M800003aBcDeFgHiJk.mgg");
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos_plist_tests {
+        use super::*;
+        use plist::{Dictionary, Uid, Value};
+
+        fn write_synthetic_plist(
+            path: &Path,
+            authst: Option<&str>,
+            user_account: Option<&str>,
+            n_user_id: Option<u64>,
+        ) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+
+            let mut outer = Dictionary::new();
+
+            if let Some(auth_str) = authst {
+                let mut objects = vec![Value::String("$null".to_string())];
+                let mut user_dict = Dictionary::new();
+
+                let auth_idx = objects.len() as u64;
+                objects.push(Value::String(auth_str.to_string()));
+                user_dict.insert("strAuthst".to_string(), Value::Uid(Uid::new(auth_idx)));
+
+                if let Some(acct) = user_account {
+                    let acct_idx = objects.len() as u64;
+                    objects.push(Value::String(acct.to_string()));
+                    user_dict.insert("strUserAccount".to_string(), Value::Uid(Uid::new(acct_idx)));
+                }
+
+                if let Some(uid_int) = n_user_id {
+                    user_dict.insert("nUserId".to_string(), Value::Integer(uid_int.into()));
+                }
+
+                objects.push(Value::Dictionary(user_dict));
+
+                let mut archive = Dictionary::new();
+                archive.insert(
+                    "$archiver".to_string(),
+                    Value::String("NSKeyedArchiver".to_string()),
+                );
+                archive.insert("$objects".to_string(), Value::Array(objects));
+
+                let mut blob = Vec::new();
+                Value::Dictionary(archive)
+                    .to_writer_binary(&mut blob)
+                    .unwrap();
+                outer.insert("AutoLoginUserInfo".to_string(), Value::Data(blob));
+            }
+
+            Value::Dictionary(outer).to_file_binary(path).unwrap();
+        }
+
+        #[test]
+        fn test_non_sandboxed_plist_only() {
+            let root = std::env::temp_dir().join(format!(
+                "qmc_plist_test_nonsandbox_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let candidates = macos_plist_candidates(&root);
+
+            write_synthetic_plist(
+                &candidates[0],
+                Some("test_authst_token_123"),
+                Some("123456789"),
+                Some(123456789),
+            );
+
+            let creds = get_qqmusic_credentials_from_paths(&candidates).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+
+            assert_eq!(creds.uin, "123456789");
+            assert_eq!(creds.authst, "test_authst_token_123");
+        }
+
+        #[test]
+        fn test_fallback_when_newest_plist_lacks_credentials() {
+            let root = std::env::temp_dir().join(format!(
+                "qmc_plist_test_fallback_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let candidates = macos_plist_candidates(&root);
+
+            // Older sandboxed plist has valid credentials
+            write_synthetic_plist(
+                &candidates[1],
+                Some("sandbox_authst_ok"),
+                Some("987654321"),
+                None,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // Newer non-sandboxed plist exists without AutoLoginUserInfo
+            write_synthetic_plist(&candidates[0], None, None, None);
+
+            let creds = get_qqmusic_credentials_from_paths(&candidates).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+
+            assert_eq!(creds.uin, "987654321");
+            assert_eq!(creds.authst, "sandbox_authst_ok");
+        }
+
+        #[test]
+        fn test_fallback_to_n_user_id_when_user_account_absent() {
+            let root = std::env::temp_dir().join(format!(
+                "qmc_plist_test_nuserid_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let candidates = macos_plist_candidates(&root);
+
+            write_synthetic_plist(
+                &candidates[0],
+                Some("authst_with_nuserid"),
+                None,
+                Some(1152921504606846977),
+            );
+
+            let creds = get_qqmusic_credentials_from_paths(&candidates).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+
+            assert_eq!(creds.uin, "1152921504606846977");
+            assert_eq!(creds.authst, "authst_with_nuserid");
+        }
     }
 }
